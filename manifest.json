@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.fishandsheep.omarping",
+  "name": "Omarping",
+  "version": "1.0.0",
+  "author": "fishandsheep",
+  "description": "Live ITTF/WTT table tennis world rankings in the Omarchy bar",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Table Tennis Rankings",
+    "description": "View live ITTF/WTT world rankings for singles and doubles",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

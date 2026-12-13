@@ -35,7 +35,7 @@ rm -rf ~/.local/state/omarchy/omarping
 
 ## Dependencies & Network Access
 
-- **Runtime dependencies**: `curl`, `python3`, `xdg-open`, and a Nerd Font (all included in a standard Omarchy installation). No `sudo` or `pkexec` is required.
+- **Runtime dependencies**: `curl`, `python3`, `xdg-open`, and a Nerd Font (all included in a standard Omarchy installation). Runs entirely as your normal user without elevated privileges.
 - **Network endpoints**: Fixed HTTPS requests to official WTT public static endpoints only:
   - `https://wtt-web-frontdoor-cthahjeqhbh6aqe3.a01.azurefd.net/ranking/SEN_SINGLES.json`
   - `https://wtt-web-frontdoor-cthahjeqhbh6aqe3.a01.azurefd.net/ranking/SEN_DOUBLES.json`

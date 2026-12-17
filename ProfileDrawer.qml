@@ -12,6 +12,15 @@ Item {
   property bool isFavorite: false
   property var cachedAvatars: ({})
   property int avatarRevision: 0
+  property string _lastProfileKey: ""
+
+  onProfileChanged: {
+    var nextKey = profile ? String(profile.key || "") : ""
+    if (nextKey !== _lastProfileKey) {
+      _lastProfileKey = nextKey
+      drawerFlick.contentY = 0
+    }
+  }
 
   signal closeRequested()
   signal toggleFavoriteRequested(string entryKey)
@@ -70,7 +79,7 @@ Item {
     Column {
       id: drawerColumn
       width: drawerFlick.width
-      spacing: Style.spacing.md
+      spacing: Style.spacing.sm
 
       // ---- Status bar (Preview vs Pinned + Close button)
       Item {
@@ -132,7 +141,7 @@ Item {
               id: avatarFrame
               required property var modelData
 
-              readonly property real frameSize: (root.profile && root.profile.isDoubles) ? Style.space(66) : Style.space(86)
+              readonly property real frameSize: (root.profile && root.profile.isDoubles) ? Style.space(60) : Style.space(76)
               readonly property string localSource: root.resolvedAvatarSource(modelData.id)
 
               width: frameSize
@@ -250,7 +259,7 @@ Item {
 
         BorderSurface {
           width: parent.cellWidth
-          height: rankStatCol.implicitHeight + Style.spacing.md * 2
+          height: rankStatCol.implicitHeight + Style.spacing.sm * 2
           radius: Style.cornerRadius
           color: Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
           borderSpec: Border.controlSpec("normal", Commons.Color.popups.text, Commons.Color.accent)
@@ -260,7 +269,8 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.spacing.md
+            anchors.leftMargin: Style.spacing.md
+            anchors.rightMargin: Style.spacing.md
             spacing: Style.spacing.xxs
 
             PlainText {
@@ -292,7 +302,7 @@ Item {
 
         BorderSurface {
           width: parent.cellWidth
-          height: pointsStatCol.implicitHeight + Style.spacing.md * 2
+          height: pointsStatCol.implicitHeight + Style.spacing.sm * 2
           radius: Style.cornerRadius
           color: Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
           borderSpec: Border.controlSpec("normal", Commons.Color.popups.text, Commons.Color.accent)
@@ -302,7 +312,8 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.spacing.md
+            anchors.leftMargin: Style.spacing.md
+            anchors.rightMargin: Style.spacing.md
             spacing: Style.spacing.xxs
 
             PlainText {
@@ -323,7 +334,7 @@ Item {
       // ---- Previous rank + Points gap / lead breakdown
       BorderSurface {
         width: parent.width
-        height: gapCol.implicitHeight + Style.spacing.md * 2
+        height: gapCol.implicitHeight + Style.spacing.sm * 2
         radius: Style.cornerRadius
         color: Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
         borderSpec: Border.controlSpec("normal", Commons.Color.popups.text, Commons.Color.accent)
@@ -333,7 +344,8 @@ Item {
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          anchors.margins: Style.spacing.md
+          anchors.leftMargin: Style.spacing.md
+          anchors.rightMargin: Style.spacing.md
           spacing: Style.spacing.xs
 
           PlainText {
@@ -504,6 +516,54 @@ Item {
             onClicked: root.openProfileUrlRequested(modelData.profileUrl)
           }
         }
+      }
+    }
+  }
+
+  // Subtle top scroll cue when drawer is scrolled down.
+  Rectangle {
+    anchors.top: parent.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    height: Style.spacing.hairline
+    color: Commons.Color.popups.text
+    opacity: (drawerFlick.contentHeight > drawerFlick.height + 2 && !drawerFlick.atYBeginning) ? 0.18 : 0
+    Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
+  }
+
+  // Subtle bottom scroll cue when more content lies below.
+  Item {
+    anchors.bottom: parent.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    height: Style.space(18)
+    visible: opacity > 0.01
+    opacity: (drawerFlick.contentHeight > drawerFlick.height + 2 && !drawerFlick.atYEnd) ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
+
+    Rectangle {
+      anchors.bottom: parent.bottom
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: Style.spacing.hairline
+      color: Commons.Color.popups.text
+      opacity: 0.18
+    }
+
+    Rectangle {
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.bottom: parent.bottom
+      anchors.bottomMargin: Style.spacing.xxs
+      width: Style.space(28)
+      height: Style.space(14)
+      radius: height / 2
+      color: Util.alpha(Commons.Color.popups.text, 0.12)
+
+      PlainText {
+        anchors.centerIn: parent
+        text: "\u{F0140}"
+        color: Commons.Color.muted
+        font.pixelSize: Style.font.caption
       }
     }
   }

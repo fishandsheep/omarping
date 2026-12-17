@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.fishandsheep.omarping",
   "name": "Omarping",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "fishandsheep",
   "description": "Live ITTF/WTT table tennis world rankings in the Omarchy bar",
   "kinds": [

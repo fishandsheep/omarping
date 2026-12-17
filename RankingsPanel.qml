@@ -53,7 +53,9 @@ Item {
   property var failedAvatarIds: ({})
   property var avatarQueue: []
   property var activeAvatarJob: null
+  property var pendingEvictedAvatarIds: []
   property int avatarRevision: 0
+  property bool avatarsIndexed: false
 
   property bool singlesLoading: false
   property bool doublesLoading: false
@@ -74,7 +76,9 @@ Item {
     : Model.filterAndOrderEntries(currentRawEntries, searchQuery, pinnedMap, false, isChineseLocale)
   readonly property int totalPinnedCount: Model.countAllPinned(dataset, pinnedMap)
   readonly property var selectedTopEntry: currentRawEntries.length > 0 ? currentRawEntries[0] : null
-  readonly property bool hasAnyData: currentRawEntries.length > 0
+  readonly property bool hasAnyData: Model.hasAnyDatasetEntries(dataset)
+  readonly property bool hasCurrentEventData: currentRawEntries.length > 0
+  readonly property bool hasActiveViewData: pinnedOnly ? hasAnyData : hasCurrentEventData
 
   // Keep the rankings list stationary under the user's cursor when the drawer expands:
   // right-anchored bar widgets expand leftward (drawer on left); left-anchored expand rightward.
@@ -101,6 +105,7 @@ Item {
     if (!bar || !anchorItem) return
     panel.open = true
     cursorIndex = -1
+    indexExistingAvatarsOnce()
     var staleMs = 30 * 60 * 1000
     var nowMs = Date.now()
     var cacheAge = dataset.fetchedAtMs > 0 ? (nowMs - dataset.fetchedAtMs) : staleMs + 1
@@ -138,15 +143,17 @@ Item {
 
   function selectEvent(eventCode) {
     if (!Model.isValidEvent(eventCode)) return
+    var wasPinnedOnly = pinnedOnly
     if (pinnedOnly) pinnedOnly = false
-    if (selectedEvent === eventCode) return
-    selectedEvent = eventCode
+    var eventChanged = selectedEvent !== eventCode
+    if (!eventChanged && !wasPinnedOnly) return
+    if (eventChanged) selectedEvent = eventCode
     cursorIndex = -1
     hoveredProfileEntry = null
     pendingHoverEntry = null
     hoverPreviewTimer.stop()
     listView.contentY = 0
-    persistState()
+    if (eventChanged) persistState()
   }
 
   function cycleEvent(delta) {
@@ -200,6 +207,12 @@ Item {
   function jumpToRelated(eventCode, entryKey) {
     if (!Model.isValidEvent(eventCode)) return
     pinnedOnly = false
+    if (searchQuery !== "") {
+      searchQuery = ""
+      searchField.text = ""
+    }
+    if (searchField.activeFocus) searchField.focus = false
+    keyCatcher.forceActiveFocus()
     if (selectedEvent !== eventCode) {
       selectedEvent = eventCode
       persistState()
@@ -252,6 +265,26 @@ Item {
     if (added) processNextAvatar()
   }
 
+  function indexExistingAvatarsOnce() {
+    if (avatarsIndexed || avatarIndexer.running) return
+    avatarsIndexed = true
+    avatarIndexer.command = [
+      "python3",
+      "-c",
+      "import json, os, sys; d = sys.argv[1]; out = []\n"
+        + "if os.path.isdir(d):\n"
+        + "  for fn in os.listdir(d):\n"
+        + "    if fn.endswith('.png') and fn[:-4].isdigit():\n"
+        + "      p = os.path.join(d, fn)\n"
+        + "      try:\n"
+        + "        if os.path.isfile(p) and os.path.getsize(p) > 512: out.append(fn[:-4])\n"
+        + "      except OSError: pass\n"
+        + "print(json.dumps(out))\n",
+      root.avatarCacheDir
+    ]
+    avatarIndexer.running = true
+  }
+
   function processNextAvatar() {
     if (avatarProc.running || avatarQueue.length === 0) return
     var job = avatarQueue.shift()
@@ -261,24 +294,44 @@ Item {
     }
     var destPath = root.avatarCacheDir + "/" + job.id + ".png"
     activeAvatarJob = { id: job.id, url: job.url, destPath: destPath }
+    pendingEvictedAvatarIds = []
     avatarProc.command = [
       "python3",
       "-c",
-      "import os, subprocess, sys; dest, url, maxb = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+      "import json, os, subprocess, sys; dest, url, maxb, maxf = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n"
         + "if not url.startswith('https://photofiles.worldtabletennis.com/wtt-media/'): sys.exit(2)\n"
-        + "if os.path.isfile(dest) and os.path.getsize(dest) > 512: sys.exit(0)\n"
-        + "os.makedirs(os.path.dirname(dest), exist_ok=True)\n"
-        + "tmp = dest + '.tmp'\n"
+        + "if os.path.isfile(dest) and os.path.getsize(dest) > 512: print('[]'); sys.exit(0)\n"
+        + "d = os.path.dirname(dest)\n"
+        + "os.makedirs(d, exist_ok=True)\n"
+        + "tmp = dest + '.' + str(os.getpid()) + '.tmp'\n"
         + "r = subprocess.run(['curl', '-fsS', '--http1.1', '--max-time', '10', '--max-filesize', maxb, '--retry', '2', '--retry-all-errors', '--retry-delay', '1', '-A', 'omarchy-omarping/1.0', '-o', tmp, url])\n"
         + "if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 512:\n"
-        + "  os.replace(tmp, dest); sys.exit(0)\n"
+        + "  os.replace(tmp, dest)\n"
+        + "  evicted = []\n"
+        + "  try:\n"
+        + "    files = []\n"
+        + "    for fn in os.listdir(d):\n"
+        + "      if fn.endswith('.png') and fn[:-4].isdigit():\n"
+        + "        p = os.path.join(d, fn)\n"
+        + "        if p != dest and os.path.isfile(p): files.append((os.path.getmtime(p), p, fn[:-4]))\n"
+        + "    if len(files) >= maxf:\n"
+        + "      files.sort()\n"
+        + "      for _, oldp, oldid in files[:len(files) - maxf + 1]:\n"
+        + "        try:\n"
+        + "          os.remove(oldp)\n"
+        + "          evicted.append(oldid)\n"
+        + "        except OSError: pass\n"
+        + "  except OSError: pass\n"
+        + "  print(json.dumps(evicted))\n"
+        + "  sys.exit(0)\n"
         + "try:\n"
         + "  if os.path.exists(tmp): os.remove(tmp)\n"
         + "except OSError: pass\n"
         + "sys.exit(1)\n",
       destPath,
       job.url,
-      String(Model.MAX_AVATAR_BYTES)
+      String(Model.MAX_AVATAR_BYTES),
+      String(Model.MAX_CACHED_AVATARS)
     ]
     avatarProc.running = true
   }
@@ -290,29 +343,55 @@ Item {
       autoRefreshEnabled: autoRefreshEnabled
     }
     pluginState = nextState
-    writeJsonAtomically(stateWriter, stateFilePath, Model.serializeState(nextState))
+    enqueueJsonWrite(stateWriter, stateFilePath, Model.serializeState(nextState))
   }
 
   function persistCache(nextDataset) {
-    writeJsonAtomically(cacheWriter, cacheFilePath, Model.serializeCache(nextDataset))
+    enqueueJsonWrite(cacheWriter, cacheFilePath, Model.serializeCache(nextDataset))
   }
 
-  // Write JSON safely via argv with zero shell interpolation.
-  function writeJsonAtomically(proc, path, payload) {
-    if (proc.running) proc.running = false
-    proc.command = [
+  function enqueueJsonWrite(writer, path, payload) {
+    writer.targetPath = path
+    writer.pendingPayload = payload
+    if (!writer.running) flushJsonWrite(writer)
+  }
+
+  function flushJsonWrite(writer) {
+    if (writer.running || writer.pendingPayload === "" || writer.targetPath === "") return
+    var payload = writer.pendingPayload
+    var path = writer.targetPath
+    writer.pendingPayload = ""
+    startAtomicJsonWrite(writer, path, payload)
+  }
+
+  // Write JSON safely via chunked argv (staying well under Linux MAX_ARG_STRLEN)
+  // with zero shell interpolation and PID-scoped atomic rename.
+  function startAtomicJsonWrite(proc, path, payload) {
+    var chunks = Model.splitPayloadForArgv(payload)
+    var cmd = [
       "python3",
       "-c",
-      "import os, sys; p = sys.argv[1]; d = os.path.dirname(p); os.makedirs(d, exist_ok=True); t = p + '.tmp'; f = open(t, 'w', encoding='utf-8'); f.write(sys.argv[2]); f.close(); os.replace(t, p)",
-      path,
-      payload
+      "import os, sys; p = sys.argv[1]; payload = ''.join(sys.argv[2:]); d = os.path.dirname(p); os.makedirs(d, exist_ok=True); t = p + '.' + str(os.getpid()) + '.tmp'\n"
+        + "try:\n"
+        + "  with open(t, 'w', encoding='utf-8') as f: f.write(payload)\n"
+        + "  os.replace(t, p)\n"
+        + "except Exception:\n"
+        + "  try:\n"
+        + "    if os.path.exists(t): os.remove(t)\n"
+        + "  except OSError: pass\n"
+        + "  raise\n",
+      path
     ]
+    for (var i = 0; i < chunks.length; i++) cmd.push(chunks[i])
+    proc.command = cmd
     proc.running = true
   }
 
   function refresh() {
     if (loading) return
     errorMessageKey = ""
+    failedAvatarIds = ({})
+    if (activeProfile) ensureAvatarsForProfile(activeProfile)
     pendingSinglesResult = null
     pendingDoublesResult = null
     singlesBatchDone = false
@@ -393,6 +472,15 @@ Item {
     if (next >= total) next = total - 1
     cursorIndex = next
     listView.positionViewAtIndex(cursorIndex, ListView.Contain)
+    if (cursorIndex >= 0 && cursorIndex < filteredEntries.length) {
+      if (profilePinned) {
+        pinnedProfileEntry = filteredEntries[cursorIndex]
+      } else if (hoveredProfileEntry !== null) {
+        hoverPreviewTimer.stop()
+        pendingHoverEntry = null
+        hoveredProfileEntry = filteredEntries[cursorIndex]
+      }
+    }
   }
 
   // Hover debounce timers (run only while pointer is actively transitioning).
@@ -445,19 +533,75 @@ Item {
     }
   }
 
-  Process { id: stateWriter }
-  Process { id: cacheWriter }
+  Process {
+    id: stateWriter
+    property string targetPath: ""
+    property string pendingPayload: ""
+    onExited: Qt.callLater(function() { root.flushJsonWrite(stateWriter) })
+  }
+  Process {
+    id: cacheWriter
+    property string targetPath: ""
+    property string pendingPayload: ""
+    onExited: Qt.callLater(function() { root.flushJsonWrite(cacheWriter) })
+  }
   Process { id: urlOpener }
 
   Process {
+    id: avatarIndexer
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var raw = String(text || "").trim()
+        if (!raw) return
+        try {
+          var ids = JSON.parse(raw)
+          if (!Array.isArray(ids) || ids.length === 0) return
+          var nextMap = ({})
+          for (var k in root.cachedAvatars) nextMap[k] = root.cachedAvatars[k]
+          var changed = false
+          for (var i = 0; i < ids.length; i++) {
+            var id = String(ids[i] || "")
+            if (/^\d{1,12}$/.test(id) && !nextMap[id]) {
+              nextMap[id] = "file://" + root.avatarCacheDir + "/" + id + ".png"
+              changed = true
+            }
+          }
+          if (changed) {
+            root.cachedAvatars = nextMap
+            root.avatarRevision++
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  Process {
     id: avatarProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var raw = String(text || "").trim()
+        if (!raw) return
+        try {
+          var parsed = JSON.parse(raw)
+          if (Array.isArray(parsed)) root.pendingEvictedAvatarIds = parsed
+        } catch (e) {}
+      }
+    }
     onExited: function(exitCode) {
       var job = root.activeAvatarJob
+      var evicted = Array.isArray(root.pendingEvictedAvatarIds) ? root.pendingEvictedAvatarIds : []
       root.activeAvatarJob = null
+      root.pendingEvictedAvatarIds = []
       if (job) {
         if (exitCode === 0) {
           var nextMap = ({})
           for (var k in root.cachedAvatars) nextMap[k] = root.cachedAvatars[k]
+          for (var ei = 0; ei < evicted.length; ei++) {
+            var evId = String(evicted[ei] || "")
+            if (evId && evId !== job.id) delete nextMap[evId]
+          }
           nextMap[job.id] = "file://" + job.destPath
           root.cachedAvatars = nextMap
           root.avatarRevision++
@@ -577,6 +721,7 @@ Item {
       // Enter pins the profile drawer for the highlighted row; Space toggles favorite.
       onReturnRequested: {
         handledReturn = true
+        Qt.callLater(function() { keyCatcher.handledReturn = false })
         if (root.cursorIndex >= 0 && root.cursorIndex < root.filteredEntries.length)
           root.pinProfileForRow(root.filteredEntries[root.cursorIndex])
       }
@@ -915,9 +1060,9 @@ Item {
               }
             }
 
-            // ---- Inline warning banner when refresh failed but cached data exists
+            // ---- Inline warning banner when refresh failed but current view has cached data
             BorderSurface {
-              visible: root.errorMessageKey !== "" && root.hasAnyData
+              visible: root.errorMessageKey !== "" && root.hasActiveViewData
               width: parent.width
               height: bannerRow.implicitHeight + Style.spacing.md * 2
               radius: Style.cornerRadius
@@ -1036,9 +1181,10 @@ Item {
               width: parent.width
               height: {
                 var maxListH = Math.max(Style.space(220), Math.min(Style.space(390), panel.availableCardHeight > 0 ? panel.availableCardHeight - Style.space(220) : Style.space(390)))
-                if (root.filteredEntries.length === 0) return Style.space(130)
+                if (root.filteredEntries.length === 0) return root.profileVisible ? Math.min(maxListH, Style.space(300)) : Style.space(130)
                 var naturalH = root.filteredEntries.length * Style.space(34) + Style.space(8)
-                return Math.min(maxListH, Math.max(Style.space(120), naturalH))
+                var minH = root.profileVisible ? Style.space(300) : Style.space(120)
+                return Math.min(maxListH, Math.max(minH, naturalH))
               }
 
               HoverHandler {
@@ -1254,11 +1400,11 @@ Item {
                   width: parent.width
                   horizontalAlignment: Text.AlignHCenter
                   wrapMode: Text.WordWrap
-                  color: root.errorMessageKey !== "" && !root.hasAnyData ? Commons.Color.urgent : Commons.Color.muted
+                  color: root.errorMessageKey !== "" && !root.hasActiveViewData ? Commons.Color.urgent : Commons.Color.muted
                   font.pixelSize: Style.font.body
                   text: {
-                    if (root.loading && !root.hasAnyData) return strings.t("state.loading")
-                    if (root.errorMessageKey !== "" && !root.hasAnyData) return strings.t(root.errorMessageKey)
+                    if (root.loading && !root.hasActiveViewData) return strings.t("state.loading")
+                    if (root.errorMessageKey !== "" && !root.hasActiveViewData) return strings.t(root.errorMessageKey)
                     if (root.pinnedOnly) return strings.t("state.noPinnedAny")
                     if (root.searchQuery !== "") return strings.t("state.noMatches")
                     return strings.t("state.empty")
@@ -1266,7 +1412,7 @@ Item {
                 }
 
                 Button {
-                  visible: !root.loading && root.errorMessageKey !== "" && !root.hasAnyData
+                  visible: !root.loading && root.errorMessageKey !== "" && !root.hasActiveViewData
                   anchors.horizontalCenter: parent.horizontalCenter
                   text: strings.t("action.retry")
                   onClicked: root.refresh()

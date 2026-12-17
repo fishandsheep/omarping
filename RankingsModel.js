@@ -11,7 +11,7 @@ var EVENTS = ["MS", "WS", "MD", "WD", "XD"]
 // Strict safety & memory bounds for downloaded and persisted data.
 var MAX_RESPONSE_BYTES = 1048576 // 1 MiB
 var MAX_RAW_ITEMS = 1200
-var MAX_TOP_N = 50
+var MAX_TOP_N = 100
 var MAX_NAME_LEN = 72
 var MAX_COUNTRY_NAME_LEN = 48
 var MAX_ID_LEN = 32
@@ -20,6 +20,8 @@ var MAX_PINS = 40
 var MAX_TOOLTIP_LEN = 120
 var AUTO_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000 // 6 hours
 var MAX_AVATAR_BYTES = 655360 // 640 KiB
+var MAX_CACHED_AVATARS = 120
+var ARGV_CHUNK_CHARS = 32768 // <= 98 KiB UTF-8 per argv entry (under Linux 128 KiB MAX_ARG_STRLEN)
 var WTT_PLAYER_PROFILE_PREFIX = "https://www.worldtabletennis.com/playerdetail?playerId="
 
 function emptyDataset() {
@@ -34,6 +36,15 @@ function emptyDataset() {
     publishDateIso: "",
     fetchedAtMs: 0
   }
+}
+
+function hasAnyDatasetEntries(dataset) {
+  if (!dataset || typeof dataset !== "object") return false
+  for (var i = 0; i < EVENTS.length; i++) {
+    var list = dataset[EVENTS[i]]
+    if (Array.isArray(list) && list.length > 0) return true
+  }
+  return false
 }
 
 function emptyState() {
@@ -505,6 +516,28 @@ function serializeCache(dataset) {
     out[ev] = Array.isArray(d[ev]) ? d[ev].slice(0, MAX_TOP_N) : []
   }
   return JSON.stringify(out)
+}
+
+// Split a serialized JSON string into UTF-8-safe argv chunks so large payloads
+// (e.g. Top-100 cache > 128 KiB) never exceed Linux MAX_ARG_STRLEN (E2BIG).
+function splitPayloadForArgv(payload, maxChars) {
+  var text = String(payload || "")
+  var limit = maxChars > 0 ? maxChars : ARGV_CHUNK_CHARS
+  if (text.length <= limit) return [text]
+  var chunks = []
+  var i = 0
+  while (i < text.length) {
+    var end = Math.min(text.length, i + limit)
+    // Avoid splitting a UTF-16 surrogate pair across chunks.
+    if (end < text.length) {
+      var code = text.charCodeAt(end - 1)
+      if (code >= 0xD800 && code <= 0xDBFF) end--
+    }
+    if (end <= i) end = Math.min(text.length, i + limit)
+    chunks.push(text.slice(i, end))
+    i = end
+  }
+  return chunks
 }
 
 function parseStateFile(rawText) {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import cp from "node:child_process"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 import vm from "node:vm"
@@ -179,14 +181,14 @@ test("parseDoublesResponse formats pairs, handles cross-association codes and NE
   assert.equal(parsed.XD[0].rankChange, null) // NEW entry
 })
 
-test("rejects oversized responses, malformed JSON, bad status, and caps top 50", () => {
+test("rejects oversized responses, malformed JSON, bad status, and caps top 100", () => {
   const huge = " ".repeat(Model.MAX_RESPONSE_BYTES + 10)
   assert.equal(Model.parseSinglesResponse(huge).ok, false)
   assert.equal(Model.parseSinglesResponse("{bad json").ok, false)
   assert.equal(Model.parseSinglesResponse(JSON.stringify({ StatusCode: 500, Result: [] })).ok, false)
 
   const items = []
-  for (let i = 1; i <= 85; i++) {
+  for (let i = 1; i <= 125; i++) {
     items.push({
       IttfId: String(100000 + i),
       PlayerName: "Player " + i,
@@ -199,8 +201,9 @@ test("rejects oversized responses, malformed JSON, bad status, and caps top 50",
   }
   const parsed = Model.parseSinglesResponse(JSON.stringify({ StatusCode: 200, Result: items }))
   assert.equal(parsed.ok, true)
+  assert.equal(Model.MAX_TOP_N, 100)
   assert.equal(parsed.MS.length, Model.MAX_TOP_N)
-  assert.equal(parsed.MS[49].rank, 50)
+  assert.equal(parsed.MS[99].rank, 100)
 })
 
 test("neutralizes markup-shaped untrusted input for shared tooltip sinks", () => {
@@ -420,12 +423,129 @@ test("static QML safety audit: PlainText-only, Style.duration, no state collisio
     }
   }
 
-  // Verify all event keys exist in both catalogs
+  // Verify all event keys exist in both catalogs and en/zh-CN have exact key parity
   for (const ev of Model.EVENTS) {
     for (const suffix of ["short", "full"]) {
       const k = `event.${ev}.${suffix}`
       assert.ok(Object.prototype.hasOwnProperty.call(en, k), `Missing ${k} in en.json`)
       assert.ok(Object.prototype.hasOwnProperty.call(zh, k), `Missing ${k} in zh-CN.json`)
     }
+  }
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort(), "en.json and zh-CN.json key sets must match")
+
+  // Regression guards for atomic write coalescing, chunked argv, avatar eviction sync, and safe Return/Space handling
+  const panelSrc = fs.readFileSync(path.join(ROOT, "RankingsPanel.qml"), "utf8")
+  assert.equal(/proc\.running\s*=\s*false/.test(panelSrc), false, "Atomic writers must coalesce rather than killing in-flight processes")
+  assert.ok(panelSrc.includes("Model.splitPayloadForArgv(payload)"), "Atomic writer must chunk payloads to avoid Linux E2BIG")
+  assert.ok(panelSrc.includes("Qt.callLater(function() { root.flushJsonWrite(stateWriter) })"), "stateWriter must defer flush via Qt.callLater")
+  assert.ok(panelSrc.includes("Qt.callLater(function() { root.flushJsonWrite(cacheWriter) })"), "cacheWriter must defer flush via Qt.callLater")
+  assert.ok(panelSrc.includes("root.hasActiveViewData"), "Banner and empty-state must share hasActiveViewData")
+  assert.ok(panelSrc.includes("delete nextMap[evId]"), "avatarProc must evict removed IDs from cachedAvatars")
+  assert.ok(panelSrc.includes("Qt.callLater(function() { keyCatcher.handledReturn = false })"), "handledReturn must auto-reset via Qt.callLater")
+})
+
+test("splitPayloadForArgv stays under Linux MAX_ARG_STRLEN and persists a 200 KiB Top-100 cache cleanly", () => {
+  // Build a realistic 5x100 dataset (~200 KiB JSON)
+  const ds = Model.emptyDataset()
+  ds.rankingYear = 2026
+  ds.rankingWeek = 51
+  ds.publishDateIso = "2026-12-14"
+  ds.fetchedAtMs = 1797206400000
+  for (const ev of Model.EVENTS) {
+    for (let i = 1; i <= 100; i++) {
+      ds[ev].push({
+        key: `${ev}:${100000 + i}`,
+        eventCode: ev,
+        rank: i,
+        previousRank: i,
+        rankChange: 0,
+        displayName: `Player Number ${i} / Partner ${i}`,
+        playerIds: [String(100000 + i)],
+        playerNames: [`Player Number ${i}`],
+        countryCode: "CHN",
+        countryName: "China",
+        ageCategory: "SEN",
+        points: 10000 - i * 50,
+        isDoubles: ev !== "MS" && ev !== "WS"
+      })
+    }
+  }
+  const serialized = Model.serializeCache(ds)
+  assert.ok(Buffer.byteLength(serialized, "utf8") > 131072, "Test payload should exceed single-argv Linux limit")
+
+  const chunks = Model.splitPayloadForArgv(serialized)
+  assert.ok(chunks.length >= 4)
+  assert.equal(chunks.join(""), serialized)
+  for (const c of chunks) {
+    assert.ok(Buffer.byteLength(c, "utf8") < 131072, "Every argv chunk must stay below 128 KiB")
+  }
+
+  // Also test CJK + surrogate-pair boundary safety
+  const cjkAndEmoji = "王楚钦".repeat(12000) + "🏓" + "孙颖莎".repeat(12000)
+  const cjkChunks = Model.splitPayloadForArgv(cjkAndEmoji)
+  assert.equal(cjkChunks.join(""), cjkAndEmoji)
+  for (const c of cjkChunks) {
+    assert.ok(Buffer.byteLength(c, "utf8") <= 98304, "CJK chunk must stay <= 96 KiB UTF-8")
+  }
+
+  // End-to-end python3 atomic write with chunked argv (verifies no E2BIG on this OS)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omarping-cache-"))
+  try {
+    const dest = path.join(tmpDir, "cache.json")
+    const py = "import os, sys; p = sys.argv[1]; payload = ''.join(sys.argv[2:]); d = os.path.dirname(p); os.makedirs(d, exist_ok=True); t = p + '.' + str(os.getpid()) + '.tmp'\n"
+      + "try:\n"
+      + "  with open(t, 'w', encoding='utf-8') as f: f.write(payload)\n"
+      + "  os.replace(t, p)\n"
+      + "except Exception:\n"
+      + "  try:\n"
+      + "    if os.path.exists(t): os.remove(t)\n"
+      + "  except OSError: pass\n"
+      + "  raise\n"
+    cp.execFileSync("python3", ["-c", py, dest, ...chunks])
+    const written = fs.readFileSync(dest, "utf8")
+    assert.equal(written, serialized)
+    const reparsed = Model.parseCacheFile(written)
+    assert.ok(reparsed)
+    assert.equal(reparsed.MS.length, 100)
+    assert.equal(reparsed.XD.length, 100)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("hasAnyDatasetEntries checks across all 5 categories", () => {
+  assert.equal(Model.hasAnyDatasetEntries(null), false)
+  assert.equal(Model.hasAnyDatasetEntries(Model.emptyDataset()), false)
+  const partial = Model.emptyDataset()
+  partial.XD = [{ key: "XD:1", eventCode: "XD", rank: 1, displayName: "A / B", points: 1000 }]
+  assert.equal(Model.hasAnyDatasetEntries(partial), true)
+})
+
+test("PlayerNamesZh has 100% pinyin coverage for BY_ID and PlayerAvatars paths are valid", () => {
+  const Zh = loadQmlJsModule("PlayerNamesZh.js")
+  const Av = loadQmlJsModule("PlayerAvatars.js")
+
+  const missingPinyin = Object.keys(Zh.BY_ID).filter((id) => !Zh.PINYIN_BY_ID[id] || !String(Zh.PINYIN_BY_ID[id]).trim())
+  assert.deepEqual(missingPinyin, [], "Every BY_ID entry must have a non-empty PINYIN_BY_ID entry")
+
+  // Spot-check newly covered foreign & Asian pinyin initials
+  const sample = [
+    { key: "MS:102832", eventCode: "MS", rank: 10, previousRank: 10, rankChange: 0, displayName: "Patrick FRANZISKA", playerIds: ["102832"], playerNames: ["Patrick FRANZISKA"], countryCode: "GER", countryName: "Germany", points: 2500, isDoubles: false },
+    { key: "MS:116620", eventCode: "MS", rank: 12, previousRank: 12, rankChange: 0, displayName: "Benedikt DUDA", playerIds: ["116620"], playerNames: ["Benedikt DUDA"], countryCode: "GER", countryName: "Germany", points: 2300, isDoubles: false },
+    { key: "MS:118927", eventCode: "MS", rank: 15, previousRank: 15, rankChange: 0, displayName: "Darko JORGIC", playerIds: ["118927"], playerNames: ["Darko JORGIC"], countryCode: "SLO", countryName: "Slovenia", points: 2100, isDoubles: false },
+    { key: "MS:116853", eventCode: "MS", rank: 28, previousRank: 28, rankChange: 0, displayName: "Anton KALLBERG", playerIds: ["116853"], playerNames: ["Anton KALLBERG"], countryCode: "SWE", countryName: "Sweden", points: 1400, isDoubles: false }
+  ]
+  assert.deepEqual(plain(Model.filterAndOrderEntries(sample, "flxsk", {}, false, true).map((r) => r.key)), ["MS:102832"])
+  assert.deepEqual(plain(Model.filterAndOrderEntries(sample, "dd", {}, false, true).map((r) => r.key)), ["MS:116620"])
+  assert.deepEqual(plain(Model.filterAndOrderEntries(sample, "yqk", {}, false, true).map((r) => r.key)), ["MS:118927"])
+  assert.deepEqual(plain(Model.filterAndOrderEntries(sample, "kebg", {}, false, true).map((r) => r.key)), ["MS:116853"])
+
+  // Verify backfilled Top-50 avatars and validate all PATH_BY_ID entries
+  for (const id of ["133405", "133000", "116853", "117332", "114726", "200044"]) {
+    assert.ok(Av.avatarUrlForId(id).startsWith("https://photofiles.worldtabletennis.com/wtt-media/"), `Missing avatar URL for ${id}`)
+  }
+  for (const [id, rel] of Object.entries(Av.PATH_BY_ID)) {
+    assert.match(id, /^\d{1,12}$/, `Non-numeric avatar key: ${id}`)
+    assert.equal(String(rel).includes(".."), false, `Path traversal in avatar path for ${id}`)
   }
 })
